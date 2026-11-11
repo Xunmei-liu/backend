@@ -7,11 +7,9 @@ from flask import request, jsonify, g
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_JWT_ISSUER = os.environ.get("SUPABASE_JWT_ISSUER")
 
-# AUTH_MODE=dev skips token verification and treats every request as one fixed local
-# user, so contributors can run the API without a Supabase project. It must never be
-# enabled on a deployed service, so refuse to start on Cloud Run (K_SERVICE is set there).
+# Development auth is local-only; never expose its shared user on a hosted service.
 DEV_AUTH = os.environ.get("AUTH_MODE") == "dev"
-if DEV_AUTH and os.environ.get("K_SERVICE"):
+if DEV_AUTH and (os.environ.get("K_SERVICE") or os.environ.get("RENDER")):
     raise RuntimeError("AUTH_MODE=dev is not allowed on a deployed service")
 
 if DEV_AUTH:
