@@ -1,13 +1,13 @@
 """Checkpointed deck processing. Run with the existing single-worker queue."""
 
 import json
-import os
-import tempfile
 import uuid
+from datetime import datetime
 
 from backend.db import db
 from backend.image_store import get_store
 from backend.models import DeckDiagram, Flowchart, SlideDeck
+from backend.descriptions.image_description import describe_image, description_document
 from backend.pipeline.deck_detection import (
     DeckError,
     crop_region,
@@ -18,8 +18,9 @@ from backend.pipeline.deck_detection import (
 )
 
 
-def process_deck(deck_id, process_image):
-    """Keep successful crops/graphs on retry; never change completed descriptions."""
+def process_deck(deck_id, describe=None, phase="legacy"):
+    """Keep successful crops and completed descriptions on retry."""
+    describe = describe or describe_image
     deck = db.session.get(SlideDeck, deck_id)
     if deck is None:
         raise DeckError("The slide deck no longer exists.")
@@ -48,7 +49,7 @@ def process_deck(deck_id, process_image):
                             kind=region["kind"],
                             box_json=json.dumps(region["box_2d"]),
                             image_id=image_id,
-                            status="queued",
+                            status="review" if phase == "detect" else "queued",
                         )
                     )
                 pages[index] = {"status": "done", "count": len(regions)}
@@ -69,8 +70,10 @@ def process_deck(deck_id, process_image):
             deck.pages_json = json.dumps(pages)
             db.session.commit()
 
-    # Once detection succeeds everywhere, retries only need crops, not the whole private PDF.
-    if all(page["status"] == "done" for page in pages):
+    if phase == "detect":
+        return {"deck_id": deck.id}
+
+    if phase == "legacy" and all(page["status"] == "done" for page in pages):
         deck.pdf_data = None
         db.session.commit()
 
@@ -80,37 +83,55 @@ def process_deck(deck_id, process_image):
         .all()
     )
     for item in items:
-        if item.status in ("ready", "awaiting_description"):
+        if item.status in ("ready", "excluded"):
             continue
         item.status = "processing"
         item.error = None
         db.session.commit()
-        tmp_path = None
         try:
+            if not item.image_id:
+                if not deck.pdf_data:
+                    raise DeckError("The source PDF is unavailable. Please upload it again.")
+                image = render_slide(deck.pdf_data, item.page_number - 1)
+                try:
+                    item.image_id = get_store().put(
+                        deck.owner_id, crop_region(image, json.loads(item.box_json), padding=0), "image/png"
+                    )
+                    db.session.commit()
+                finally:
+                    image.close()
             stored = get_store().get(item.image_id, deck.owner_id)
             if not stored:
                 raise DeckError("The cropped image is missing. Please upload the deck again.")
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-                tmp.write(stored[0])
-                tmp_path = tmp.name
-            graph = process_image(tmp_path, base_name=f"deck_{item.id}")
-            if not isinstance(graph, dict) or not graph.get("nodes"):
-                raise DeckError("The existing diagram reader found no nodes in this image.")
-            record = Flowchart(
-                flowchart_id=str(uuid.uuid4()),
-                owner_id=deck.owner_id,
-                title=item.title,
-                json_data=json.dumps(graph),
-                flowchart_type="flowchart",
-                image_id=item.image_id,
-                image_mime="image/png",
-                visibility="private",
-                is_published=False,
-                image_public=False,
-            )
+            record = Flowchart.query.filter_by(
+                flowchart_id=item.flowchart_id, owner_id=deck.owner_id, deleted_at=None
+            ).first() if item.flowchart_id else None
+            if record and (record.short_alt or record.summary):
+                item.status = "ready"
+                db.session.commit()
+                continue
+            description = describe(stored[0], stored[1])
+            if record is None:
+                record = Flowchart(
+                    flowchart_id=str(uuid.uuid4()),
+                    owner_id=deck.owner_id,
+                    title=item.title,
+                    json_data=json.dumps(description_document()),
+                    flowchart_type="unknown",
+                    image_id=item.image_id,
+                    image_mime="image/png",
+                    visibility="private",
+                )
+            record.json_data = json.dumps(description_document())
+            record.short_alt = description["short_alt"]
+            record.summary = description["summary"]
+            record.public_slug = record.public_slug or uuid.uuid4().hex[:12]
+            record.is_published = True
+            record.image_public = True
+            record.published_at = datetime.utcnow()
             db.session.add(record)
             item.flowchart_id = record.flowchart_id
-            item.status = "awaiting_description"
+            item.status = "ready"
             db.session.commit()
         except Exception as exc:
             db.session.rollback()
@@ -118,11 +139,11 @@ def process_deck(deck_id, process_image):
             item.error = (
                 str(exc)
                 if isinstance(exc, DeckError)
-                else ("The existing image reader failed. Check OCR/AI credentials and retry.")
+                else "Image description failed. Check Gemini settings and retry."
             )
             db.session.commit()
-        finally:
-            if tmp_path:
-                os.unlink(tmp_path)
 
+    if phase == "generate" and all(item.image_id or item.status == "excluded" for item in items):
+        deck.pdf_data = None
+        db.session.commit()
     return {"deck_id": deck.id}

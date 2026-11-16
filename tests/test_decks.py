@@ -14,6 +14,7 @@ from PIL import Image
 from backend.app_factory import create_app
 from backend.db import db
 from backend.jobs.decks import process_deck
+from backend.jobs.worker import process_job
 from backend.models import DeckDiagram, Flowchart, Job, SlideDeck, StemImage
 from backend.pipeline.deck_detection import (
     DeckError,
@@ -25,12 +26,7 @@ from backend.pipeline.deck_detection import (
     validate_regions,
 )
 
-GRAPH = {
-    "nodes": [
-        {"id": "a", "label": "Start", "shape": "rectangle", "coordinates": [[0, 0], [100, 50]]}
-    ],
-    "edges": [],
-}
+DESCRIPTION = {"short_alt": "Antibodies bind antigens.", "summary": "Antibodies bind antigens on the plate.\n\n## Transcribed text\n\nAntibodies"}
 REGION = {"name": "Example diagram", "kind": "flowchart", "box_2d": [100, 100, 900, 900]}
 
 
@@ -147,18 +143,80 @@ class DeckRouteTests(unittest.TestCase):
                 503,
             )
 
+    @patch("backend.jobs.decks.describe_image", return_value=DESCRIPTION)
     @patch("backend.jobs.decks.detect_regions", return_value=[REGION])
-    def test_end_to_end_persistence_and_idempotent_finalize(self, detect):
+    def test_review_adjust_exclude_add_save_and_generate(self, detect, describe):
+        deck_id = self.upload(2)
+        deck = db.session.get(SlideDeck, deck_id)
+        job = db.session.get(Job, deck.job_id)
+        process_job(job)
+        self.assertEqual(job.status, "done")
+        describe.assert_not_called()
+        self.assertEqual(Flowchart.query.count(), 0)
+        self.assertIsNotNone(deck.pdf_data)
+        self.assertEqual(self.client.get(f"/decks/{deck_id}/slides/1/image").status_code, 200)
+        result = self.client.get(f"/decks/{deck_id}").get_json()
+        items = [{key: item[key] for key in ("id", "page_number", "box", "title", "selected")} for item in result["items"]]
+        items[0]["box"] = [0, 0, 500, 500]
+        items[1]["selected"] = False
+        items.append({"page_number": 2, "box": [200, 200, 800, 800], "title": "Manual biology diagram", "selected": True})
+        endpoint = f"/decks/{deck_id}/review"
+        self.assertEqual(self.client.post(endpoint, json={"revision": 0, "items": items}).status_code, 200)
+        describe.assert_not_called()
+        db.session.expire_all()
+        saved = self.client.get(f"/decks/{deck_id}").get_json()
+        self.assertEqual(saved["revision"], 1)
+        self.assertEqual(saved["items"][0]["box"], [0, 0, 500, 500])
+        self.assertEqual(saved["items"][1]["status"], "excluded")
+        self.assertEqual(self.client.post(endpoint, json={"revision": 0, "items": items}).status_code, 409)
+        items = [{key: item[key] for key in ("id", "page_number", "box", "title", "selected")} for item in saved["items"]]
+        self.assertEqual(self.client.post(endpoint, json={"revision": 1, "items": items, "generate": True}).status_code, 202)
+        self.assertEqual(self.client.post(endpoint, json={"revision": 1, "items": items, "generate": True}).status_code, 409)
+        db.session.expire_all()
+        process_job(db.session.get(Job, deck.job_id))
+        self.assertEqual(describe.call_count, 2)
+        self.assertEqual(detect.call_count, 2)
+        self.assertEqual(Flowchart.query.count(), 2)
+        first_bytes = describe.call_args_list[0].args[0]
+        self.assertEqual(Image.open(io.BytesIO(first_bytes)).size, (640, 360))
+        self.assertIsNone(deck.pdf_data)
+        self.assertEqual(self.client.get(f"/decks/{deck_id}/slides/1/image").status_code, 410)
+        finished = self.client.get(f"/decks/{deck_id}").get_json()
+        self.assertEqual([item["status"] for item in finished["items"]], ["ready", "excluded", "ready"])
+        for item in finished["items"]:
+            if item["selected"]:
+                self.assertEqual(self.client.get(item["public_path"]).status_code, 200)
+
+    @patch("backend.jobs.decks.detect_regions", return_value=[])
+    def test_empty_detection_can_add_and_review_rejects_bad_bounds(self, _detect):
         deck_id = self.upload()
-        reader = Mock(return_value=GRAPH)
+        job = db.session.get(Job, db.session.get(SlideDeck, deck_id).job_id)
+        process_job(job)
+        endpoint = f"/decks/{deck_id}/review"
+        item = {"page_number": 1, "title": "Added", "box": [0, 0, 1000, 1000], "selected": True}
+        self.assertEqual(self.client.post(endpoint, json={"revision": 0, "items": [], "generate": True}).status_code, 400)
+        for patch_data in ({"box": [0, -1, 100, 100]}, {"box": [0, 0, 1, 1]}, {"page_number": 2}, {"selected": "yes"}, {"id": "foreign"}):
+            self.assertEqual(self.client.post(endpoint, json={"revision": 0, "items": [{**item, **patch_data}]}).status_code, 400)
+        self.assertEqual(self.client.post(endpoint, json={"revision": 0, "items": [item]}).status_code, 200)
+        db.session.get(SlideDeck, deck_id).owner_id = "different-owner"
+        db.session.commit()
+        self.assertEqual(self.client.get(f"/decks/{deck_id}/slides/1/image").status_code, 404)
+        self.assertEqual(self.client.post(endpoint, json={"revision": 1, "items": []}).status_code, 404)
+
+    @patch("backend.jobs.decks.detect_regions", return_value=[REGION])
+    def test_worker_publishes_descriptions_without_a_browser(self, detect):
+        deck_id = self.upload()
+        reader = Mock(return_value=DESCRIPTION)
         process_deck(deck_id, reader)
         result = self.client.get(f"/decks/{deck_id}").get_json()
         item = result["items"][0]
-        self.assertEqual(item["status"], "awaiting_description")
-        self.assertIsNone(item["public_path"])
+        self.assertEqual(item["status"], "ready")
+        self.assertTrue(item["public_path"])
+        self.assertEqual(item["short_alt"], DESCRIPTION["short_alt"])
+        self.assertEqual(item["summary"], DESCRIPTION["summary"])
         self.assertIsNone(db.session.get(SlideDeck, deck_id).pdf_data)
         endpoint = f"/decks/{deck_id}/diagrams/{item['id']}/finalize"
-        self.assertEqual(self.client.post(endpoint, json={}).status_code, 400)
+        self.assertEqual(self.client.post(endpoint, json={}).status_code, 200)
         self.assertEqual(
             self.client.post(
                 endpoint, json={"short_alt": "A start node.", "summary": "## Structure\nOne node."}
@@ -168,8 +226,11 @@ class DeckRouteTests(unittest.TestCase):
         record = Flowchart.query.one()
         slug = record.public_slug
         self.assertTrue(record.image_public)
+        self.assertEqual(json.loads(record.json_data), {"nodes": [], "edges": [], "description_mode": "asu"})
         self.assertEqual(record.visibility, "private")
-        self.assertEqual(self.client.get(f"/p/{slug}").status_code, 200)
+        public = self.client.get(f"/p/{slug}")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(public.get_json()["summary"], DESCRIPTION["summary"])
         self.assertEqual(self.client.get(f"/p/{slug}/image").status_code, 200)
         self.assertFalse(self.client.get("/repo").get_json())
         record.summary = "Instructor edit"
@@ -193,7 +254,7 @@ class DeckRouteTests(unittest.TestCase):
             ],
             [],
         ]
-        process_deck(deck_id, Mock(return_value=GRAPH))
+        process_deck(deck_id, Mock(return_value=DESCRIPTION))
         result = self.client.get(f"/decks/{deck_id}").get_json()
         self.assertEqual(
             [(item["page_number"], item["position"]) for item in result["items"]],
@@ -216,7 +277,7 @@ class DeckRouteTests(unittest.TestCase):
         self.assertNotIn("private detail", result["items"][0]["error"])
         detect.side_effect = [[]]
         reader.side_effect = None
-        reader.return_value = GRAPH
+        reader.return_value = DESCRIPTION
         process_deck(deck_id, reader)
         self.assertEqual(DeckDiagram.query.count(), 1)
         self.assertEqual(StemImage.query.count(), 1)
@@ -226,7 +287,7 @@ class DeckRouteTests(unittest.TestCase):
     @patch("backend.jobs.decks.detect_regions", return_value=[REGION])
     def test_owner_isolation_and_retry_claim(self, _detect):
         deck_id = self.upload()
-        process_deck(deck_id, Mock(return_value=GRAPH))
+        process_deck(deck_id, Mock(return_value=DESCRIPTION))
         item_id = DeckDiagram.query.one().id
         deck = db.session.get(SlideDeck, deck_id)
         job = db.session.get(Job, deck.job_id)

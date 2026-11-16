@@ -224,10 +224,9 @@ def detect_regions(image):
             client.close()
 
 
-def crop_region(image, box):
+def crop_region(image, box, padding=6):
     ymin, xmin, ymax, xmax = box
     width, height = image.size
-    padding = 6
     bounds = (
         max(0, math.floor(xmin * width / 1000) - padding),
         max(0, math.floor(ymin * height / 1000) - padding),

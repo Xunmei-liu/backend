@@ -17,9 +17,7 @@ from backend.models import Job
 from backend.jobs.retention import empty_payload
 from backend.descriptions.summary_service import generate_summary_bundle
 import base64
-#from backend.pipeline.pipeline import process_image
-from backend.pipeline.pipeline2 import process_image
-from backend.routes.api import json_to_mermaid
+from backend.descriptions.image_description import describe_image, description_document
 
 POLL_SECONDS = int(os.getenv("WORKER_POLL_SECONDS", "2"))
 
@@ -99,37 +97,16 @@ def process_upload_job(job: Job, payload: dict):
 
     img_bytes = base64.b64decode(image_b64)
 
-    suffix = ".png"
-    if image_mime == "image/jpeg":
-        suffix = ".jpg"
-    elif image_mime == "image/webp":
-        suffix = ".webp"
-
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(img_bytes)
-        tmp_path = tmp.name
-
-    try:
-        json_data = process_image(tmp_path, base_name="uploaded")
-        mermaid_code = json_to_mermaid(json_data)
-
-        image_data_url = f"data:{image_mime};base64," + base64.b64encode(img_bytes).decode("utf-8")
-
-        result = {
-            "mermaid_json": json_data,
-            "mermaid_code": mermaid_code,
-            "image_data_url": image_data_url,
-            "image_mime": image_mime,
-            "message": "Successfully processed image.",
-        }
-
-        complete_job(job, result)
-
-    finally:
-        try:
-            os.remove(tmp_path)
-        except Exception:
-            pass
+    description = describe_image(img_bytes, image_mime)
+    result = {
+        "mermaid_json": description_document(),
+        "mermaid_code": "",
+        **description,
+        "image_data_url": f"data:{image_mime};base64,{image_b64}",
+        "image_mime": image_mime,
+        "message": "Successfully described image.",
+    }
+    complete_job(job, result)
 
 def process_extract_chart_job(job: Job, payload: dict):
     """Chart image -> table, settings and (for bar, line, pie) a Vega-Lite spec.
@@ -177,7 +154,7 @@ def process_job(job: Job):
     if job.type == "process_deck":
         from backend.jobs.decks import process_deck
 
-        complete_job(job, process_deck(payload["deck_id"], process_image))
+        complete_job(job, process_deck(payload["deck_id"], phase=payload.get("phase", "legacy")))
         return
 
     if job.type == "extract_chart":
