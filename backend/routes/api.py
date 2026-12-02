@@ -36,6 +36,21 @@ from datetime import datetime
 
 api_bp = Blueprint("api", __name__)
 
+@api_bp.get("/ai/privacy")
+def ai_privacy():
+    from backend.ai_provider import AIProviderError, is_configured, openrouter_model, selected_provider
+    try:
+        provider = selected_provider()
+    except AIProviderError:
+        return jsonify(error="AI processing is not configured."), 503
+    response = jsonify(provider=provider, configured=is_configured(),
+                       model=openrouter_model() if provider == "openrouter" else None,
+                       no_training_routing=provider == "openrouter",
+                       account_privacy_confirmed=provider == "openrouter" and
+                       os.environ.get("OPENROUTER_ACCOUNT_PRIVACY_CONFIRMED") == "1")
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
 @api_bp.get("/")
 def home():
     return "Hello, Render!", 200
@@ -916,4 +931,3 @@ def delete_long_description(slug):
         print("Error in /longdesc/<slug> (DELETE):", traceback.format_exc())
         db.session.rollback()
         return jsonify({'error': 'Internal Server Error'}), 500
-

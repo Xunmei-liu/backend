@@ -1,7 +1,6 @@
 """Thin wrapper over an OpenAI-compatible API, used for all LLM/VLM calls.
 
-Provider: Google Gemini directly when GEMINI_API_KEY is set, otherwise OpenRouter
-(ACCESSFLOW_OPENROUTER_API_KEY).
+Provider selection follows AI_PROVIDER; an OpenRouter key takes precedence by default.
 """
 
 import base64
@@ -13,6 +12,7 @@ from typing import Optional
 
 from dotenv import load_dotenv
 from openai import OpenAI
+from backend.ai_provider import selected_provider, privacy_preferences
 
 load_dotenv()
 
@@ -20,7 +20,7 @@ OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.
 GEMINI_BASE_URL = os.environ.get(
     "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"
 )
-DEFAULT_MODEL = "google/gemini-3.1-flash-lite"
+DEFAULT_MODEL = "openai/gpt-4o" if selected_provider() == "openrouter" else "google/gemini-3.1-flash-lite"
 
 MODEL_EDGES = os.environ.get("LLM_MODEL_EDGES") or DEFAULT_MODEL
 MODEL_SUMMARY = os.environ.get("LLM_MODEL_SUMMARY") or DEFAULT_MODEL
@@ -34,12 +34,13 @@ def _env_key(name: str) -> str:
 
 
 def using_gemini() -> bool:
-    return bool(_env_key("GEMINI_API_KEY"))
+    return selected_provider() == "gemini"
 
 
 def is_configured() -> bool:
     """True when a key for either provider is set."""
-    return using_gemini() or bool(_env_key("ACCESSFLOW_OPENROUTER_API_KEY"))
+    from backend.ai_provider import is_configured as provider_is_configured
+    return provider_is_configured()
 
 
 def _model_name(model: str) -> str:
@@ -89,6 +90,8 @@ def complete(
     content.append({"type": "text", "text": prompt})
 
     kwargs = {"model": _model_name(model), "messages": [{"role": "user", "content": content}]}
+    if not using_gemini():
+        kwargs["extra_body"] = {"provider": privacy_preferences()}
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
     if temperature is not None:
@@ -103,8 +106,7 @@ def complete(
             return (resp.choices[0].message.content or "").strip()
         except Exception as e:  # network / rate limit / provider errors
             last_err = e
-            cause = repr(e.__cause__) if e.__cause__ else ""
-            print(f"LLM attempt {attempt}/{retries} via {'gemini' if using_gemini() else 'openrouter'} failed: {e} {cause}", flush=True)
+            print(f"LLM attempt {attempt}/{retries} failed ({type(e).__name__}).", flush=True)
             if attempt < retries:
                 time.sleep(retry_delay * attempt)
-    raise RuntimeError(f"LLM call failed after {retries} attempts: {str(last_err)[:300]} {repr(last_err.__cause__)[:200] if last_err and last_err.__cause__ else ''}".strip())
+    raise RuntimeError(f"LLM call failed after {retries} attempts. Check the server's AI configuration.") from None

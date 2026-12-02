@@ -1,4 +1,4 @@
-"""Locate whole figures using Gemini spatial understanding; crop the original pixels.
+"""Locate whole figures using a vision model; crop the original pixels.
 
 Coordinate convention follows the official cookbook: [ymin, xmin, ymax, xmax],
 normalized to 0..1000. Detection is separate from the existing graph extractor.
@@ -14,6 +14,7 @@ import pypdfium2 as pdfium
 from google import genai
 from google.genai import types
 from PIL import Image
+from backend.ai_provider import AIProviderError, selected_provider, vision_json
 
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_PAGES = 20
@@ -136,7 +137,7 @@ def refine_regions(regions, image_boxes):
 def validate_regions(value):
     """Reject malformed output, deduplicate near-identical boxes, then use reading order."""
     if not isinstance(value, list) or len(value) > MAX_REGIONS:
-        raise DeckError("Gemini returned an invalid figure list. Retry this deck.")
+        raise DeckError("The AI returned an invalid figure list. Retry this deck.")
     regions = []
     for item in value:
         box = item.get("box_2d") if isinstance(item, dict) else None
@@ -148,12 +149,12 @@ def validate_regions(value):
             or box[0] >= box[2]
             or box[1] >= box[3]
         ):
-            raise DeckError("Gemini returned invalid figure coordinates. Retry this deck.")
+            raise DeckError("The AI returned invalid figure coordinates. Retry this deck.")
         if any(intersection_over_union(box, r["box_2d"]) > 0.85 for r in regions):
             continue
         name = item.get("name")
         if not isinstance(name, str) or not name.strip():
-            raise DeckError("Gemini returned a figure without a name. Retry this deck.")
+            raise DeckError("The AI returned a figure without a name. Retry this deck.")
         regions.append(
             {
                 "name": name.strip()[:200],
@@ -166,8 +167,6 @@ def validate_regions(value):
 
 def detect_regions(image):
     key = os.environ.get("GEMINI_API_KEY")
-    if not key:
-        raise DeckError("The server needs GEMINI_API_KEY before it can detect diagrams.")
     # Match the cookbook's detection-sized input; crop from the full-resolution image later.
     buffer = io.BytesIO()
     with image.copy() as preview:
@@ -190,6 +189,18 @@ def detect_regions(image):
             "required": ["name", "kind", "box_2d"],
         },
     }
+    try:
+        if selected_provider() == "openrouter":
+            result = vision_json(
+                DETECTION_PROMPT, buffer.getvalue(), "image/png",
+                {"type": "OBJECT", "properties": {"figures": schema}, "required": ["figures"]},
+                "slide_figures", temperature=0,
+            )
+            return validate_regions(result.get("figures") if isinstance(result, dict) else None)
+    except AIProviderError as exc:
+        raise DeckError(str(exc)) from None
+    if not key:
+        raise DeckError("The server needs GEMINI_API_KEY before it can detect diagrams.")
     client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=90000))
     try:
         response = client.models.generate_content(

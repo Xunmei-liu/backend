@@ -1,4 +1,4 @@
-"""Owner-only PDF uploads/results; finished diagrams reuse the existing public routes."""
+"""Owner-only PDF/PPTX uploads; finished diagrams reuse existing public routes."""
 
 import datetime
 import io
@@ -13,7 +13,9 @@ from backend.auth import require_auth
 from backend.db import db
 from backend.image_store import get_store, to_data_url
 from backend.models import DeckDiagram, Flowchart, Job, SlideDeck
-from backend.pipeline.deck_detection import DeckError, MAX_PDF_BYTES, MAX_REGIONS, inspect_pdf, render_slide
+from backend.pipeline.deck_detection import DeckError, MAX_PDF_BYTES, MAX_REGIONS, render_slide
+from backend.pipeline.deck_conversion import inspect_upload
+from backend.ai_provider import is_configured
 
 decks_bp = Blueprint("decks", __name__)
 
@@ -45,19 +47,22 @@ def owned_item(deck_id, item_id):
 def upload_deck():
     upload = request.files.get("file")
     if not upload:
-        return jsonify(error="Choose a PDF slide deck."), 400
-    if not os.environ.get("GEMINI_API_KEY"):
-        return jsonify(error="The server needs GEMINI_API_KEY for slide deck uploads."), 503
+        return jsonify(error="Choose a PDF or PPTX slide deck."), 400
+    if not is_configured():
+        return jsonify(error="The server needs an API key for the selected AI provider before accepting slide decks."), 503
     data = upload.read(MAX_PDF_BYTES + 1)
     try:
-        count = inspect_pdf(data)
+        source_type, count = inspect_upload(data, upload.filename or "")
     except DeckError as exc:
         return jsonify(error=str(exc)), 400
     deck = SlideDeck(
         id=str(uuid.uuid4()),
         owner_id=g.user_id,
         filename=os.path.basename(upload.filename or "slides.pdf")[:255],
-        pdf_data=data,
+        pdf_data=data if source_type == "pdf" else None,
+        source_type=source_type,
+        source_data=data if source_type == "pptx" else None,
+        conversion_status="queued" if source_type == "pptx" else "ready",
         page_count=count,
         pages_json=json.dumps([{"status": "pending"} for _ in range(count)]),
     )
@@ -136,7 +141,9 @@ def get_deck(deck_id):
         job_status=job.status if job else "failed",
         phase=payload.get("phase", "legacy"),
         revision=payload.get("revision", 0),
-        error="Processing stopped. Retry the deck." if not job or job.status == "failed" else None,
+        source_type=deck.source_type,
+        conversion_status=deck.conversion_status,
+        error=(deck.conversion_error or "Processing stopped. Retry the deck.") if not job or job.status == "failed" else None,
     )
 
 
@@ -159,6 +166,8 @@ def get_slide_image(deck_id, page_number):
     if not 1 <= page_number <= deck.page_count:
         return jsonify(error="Slide not found."), 404
     if not deck.pdf_data:
+        if deck.conversion_status != "ready":
+            return jsonify(error="The PowerPoint is not ready for preview yet."), 409
         return jsonify(error="The source PDF was removed after crop confirmation."), 410
     image = render_slide(deck.pdf_data, page_number - 1)
     try:

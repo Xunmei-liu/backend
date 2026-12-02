@@ -52,7 +52,7 @@ class StemImage(db.Model):
 
 
 class SlideDeck(db.Model):
-    """Private upload and per-slide checkpoints for the PDF demo."""
+    """Private PDF/PPTX upload and resumable conversion/detection checkpoints."""
 
     __tablename__ = "slide_decks"
 
@@ -60,6 +60,10 @@ class SlideDeck(db.Model):
     owner_id = db.Column(db.String(64), nullable=False, index=True)
     filename = db.Column(db.String(255), nullable=False)
     pdf_data = db.Column(db.LargeBinary, nullable=True)
+    source_type = db.Column(db.String(8), nullable=False, default="pdf", server_default="pdf")
+    source_data = db.Column(db.LargeBinary, nullable=True)
+    conversion_status = db.Column(db.String(16), nullable=False, default="ready", server_default="ready")
+    conversion_error = db.Column(db.Text, nullable=True)
     page_count = db.Column(db.Integer, nullable=False)
     pages_json = db.Column(db.Text, nullable=False)
     job_id = db.Column(db.Integer, nullable=True)

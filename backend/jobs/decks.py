@@ -8,6 +8,7 @@ from backend.db import db
 from backend.image_store import get_store
 from backend.models import DeckDiagram, Flowchart, SlideDeck
 from backend.descriptions.image_description import describe_image, description_document
+from backend.pipeline.deck_conversion import convert_pptx_to_pdf
 from backend.pipeline.deck_detection import (
     DeckError,
     crop_region,
@@ -24,6 +25,24 @@ def process_deck(deck_id, describe=None, phase="legacy"):
     deck = db.session.get(SlideDeck, deck_id)
     if deck is None:
         raise DeckError("The slide deck no longer exists.")
+    if deck.source_type == "pptx" and deck.conversion_status != "ready":
+        deck.conversion_status = "converting"
+        deck.conversion_error = None
+        db.session.commit()
+        try:
+            pdf = convert_pptx_to_pdf(deck.source_data or b"")
+            # Save the PDF and checkpoint together. Retries never reconvert a saved PDF.
+            deck.pdf_data = pdf
+            deck.source_data = None
+            deck.conversion_status = "ready"
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            message = str(exc) if isinstance(exc, DeckError) else "PowerPoint conversion failed. Try exporting as PDF."
+            deck.conversion_status = "failed"
+            deck.conversion_error = message
+            db.session.commit()
+            raise DeckError(message) from exc
     pages = json.loads(deck.pages_json)
     for index, page_status in enumerate(pages):
         if page_status["status"] == "done":

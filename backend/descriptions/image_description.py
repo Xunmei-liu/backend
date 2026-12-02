@@ -7,6 +7,7 @@ from google import genai
 from google.genai import types
 
 from backend.pipeline.deck_detection import DeckError
+from backend.ai_provider import AIProviderError, selected_provider, vision_json
 
 # https://teachonline.asu.edu/image-accessibility-generator/
 ASU_PROMPT = """Using the provided image, create a description and alt-text. The image description should be objective, concise, and descriptive. Descriptions should be straight forward and factual, avoiding interpretations. Begin with a general overview of what the image portrays before providing details. Not everything needs to be described if it is not contextually important. Descriptions should utilize vivid terminology to describe various features like composition, shapes, size, texture, and color. Avoid using picture of, image of, and photo of unless needed in the context of an illustration or painting type graphic. The image alt-text should be concise. A short phrase or at most a couple of sentences Should the image or graphic contain text, add a section and transcribe all the text presented."""
@@ -23,6 +24,12 @@ DESCRIPTION_SCHEMA = {
 
 
 def describe_image(data: bytes, mime: str = "image/png") -> dict:
+    try:
+        if selected_provider() == "openrouter":
+            result = vision_json(ASU_PROMPT, data, mime, DESCRIPTION_SCHEMA, "image_description")
+            return format_description(result)
+    except AIProviderError as exc:
+        raise DeckError(str(exc)) from None
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         raise DeckError("The server needs GEMINI_API_KEY to describe images.")
@@ -38,18 +45,7 @@ def describe_image(data: bytes, mime: str = "image/png") -> dict:
                 temperature=0.2,
             ),
         )
-        result = json.loads(response.text or "null")
-        if not isinstance(result, dict) or any(
-            not isinstance(result.get(field), str) for field in DESCRIPTION_SCHEMA["required"]
-        ):
-            raise DeckError("Gemini returned an incomplete description. Please retry.")
-        alt, description = result["alt_text"].strip(), result["description"].strip()
-        if not alt or not description:
-            raise DeckError("Gemini returned an empty description. Please retry.")
-        summary = description
-        if result["transcribed_text"].strip():
-            summary += "\n\n## Transcribed text\n\n" + result["transcribed_text"].strip()
-        return {"short_alt": alt, "summary": summary}
+        return format_description(json.loads(response.text or "null"))
     except DeckError:
         raise
     except Exception as exc:
@@ -59,6 +55,20 @@ def describe_image(data: bytes, mime: str = "image/png") -> dict:
     finally:
         if hasattr(client, "close"):
             client.close()
+
+
+def format_description(result):
+    if not isinstance(result, dict) or any(
+        not isinstance(result.get(field), str) for field in DESCRIPTION_SCHEMA["required"]
+    ):
+        raise DeckError("The AI returned an incomplete description. Please retry.")
+    alt, description = result["alt_text"].strip(), result["description"].strip()
+    if not alt or not description:
+        raise DeckError("The AI returned an empty description. Please retry.")
+    summary = description
+    if result["transcribed_text"].strip():
+        summary += "\n\n## Transcribed text\n\n" + result["transcribed_text"].strip()
+    return {"short_alt": alt, "summary": summary}
 
 
 def description_document():

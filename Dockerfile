@@ -5,7 +5,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # libgl1 / libglib2.0-0 are needed by OpenCV
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+    && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libreoffice-impress fonts-dejavu fonts-liberation bubblewrap \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

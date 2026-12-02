@@ -47,6 +47,22 @@ class RenderStartTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("gunicorn", result.stdout)
 
+    def test_openrouter_does_not_require_gemini_key(self):
+        result = self.run_start(AI_PROVIDER="openrouter", ACCESSFLOW_OPENROUTER_API_KEY="test-only", GEMINI_API_KEY="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("gunicorn", result.stdout)
+
+    def test_explicit_provider_requires_its_own_key(self):
+        for settings in (
+            {"AI_PROVIDER": "openrouter"},
+            {"AI_PROVIDER": "gemini", "GEMINI_API_KEY": "", "ACCESSFLOW_OPENROUTER_API_KEY": "test-only"},
+            {"AI_PROVIDER": "invalid"},
+        ):
+            with self.subTest(settings=settings):
+                result = self.run_start(**settings)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
     def test_rejects_local_configuration(self):
         for settings in ({"AUTH_MODE": "dev"}, {"DATABASE_URL": "sqlite:///db.sqlite"}):
             with self.subTest(settings=settings):
