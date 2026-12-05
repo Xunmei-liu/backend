@@ -154,7 +154,7 @@ def process_job(job: Job):
     if job.type == "process_deck":
         from backend.jobs.decks import process_deck
 
-        complete_job(job, process_deck(payload["deck_id"], phase=payload.get("phase", "legacy")))
+        complete_job(job, process_deck(payload["deck_id"], phase=payload.get("phase", "legacy"), retry_page=payload.get("retry_page")))
         return
 
     if job.type == "extract_chart":

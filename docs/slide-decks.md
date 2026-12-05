@@ -14,6 +14,20 @@ generating shareable links. Descriptions appear beside each finished crop.
 5. Detection renders PDF pages, finds diagrams with the configured vision model, and saves crops.
 6. The owner reviews crops and confirms description generation.
 
+Detection failures do not hide crop review on successful slides. Unfinished
+slides still show their original image. The owner can draw boxes and explicitly
+confirm manual review (including a slide needing no diagrams), or retry that
+slide. The review API saves all crop edits and queues a single-slide retry in
+one revision-checked transaction. Retries preserve manual crops and successful
+pages. Generation requires every unfinished slide to be resolved first, and
+does not run detection again on manually reviewed slides.
+
+The demo uses `AI_PROVIDER=gemini`, with `GEMINI_DECK_MODEL` and
+`GEMINI_DESCRIPTION_MODEL` set to `gemini-2.5-flash`, matching the original
+slide pipeline. This is an explicit configuration, not a fallback from
+OpenRouter. Keep the Gemini key server-side and restart web and worker
+processes after switching. Existing descriptions are not regenerated.
+
 Conversion runs outside the HTTP request. GET /decks/<id> includes source_type
 and conversion_status (queued, converting, ready, failed). Safe conversion
 errors appear on the results page. Failed conversions retain the source for

@@ -203,6 +203,82 @@ class DeckRouteTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/decks/{deck_id}/slides/1/image").status_code, 404)
         self.assertEqual(self.client.post(endpoint, json={"revision": 1, "items": []}).status_code, 404)
 
+    def review_items(self, deck_id):
+        result = self.client.get(f"/decks/{deck_id}").get_json()
+        return [{key: item[key] for key in ("id", "page_number", "box", "title", "selected")} for item in result["items"]]
+
+    @patch("backend.jobs.decks.describe_image", return_value=DESCRIPTION)
+    @patch("backend.jobs.decks.detect_regions")
+    def test_partial_failure_allows_manual_review_and_generation(self, detect, describe):
+        deck_id = self.upload(2)
+        deck = db.session.get(SlideDeck, deck_id)
+        detect.side_effect = [[REGION], DeckError("Invalid coordinates")]
+        process_job(db.session.get(Job, deck.job_id))
+        self.assertEqual(self.client.get(f"/decks/{deck_id}/slides/2/image").status_code, 200)
+        items = self.review_items(deck_id)
+        items[0]["box"] = [50, 50, 950, 950]
+        endpoint = f"/decks/{deck_id}/review"
+        # Successful slides can be saved while another slide remains failed.
+        self.assertEqual(self.client.post(endpoint, json={"revision": 0, "items": items}).status_code, 200)
+        self.assertEqual(self.review_items(deck_id)[0]["box"], items[0]["box"])
+        items.append({"page_number": 2, "box": [100, 100, 900, 900], "title": "Manual", "selected": True})
+        body = {"revision": 1, "items": items, "generate": True}
+        self.assertEqual(self.client.post(endpoint, json=body).status_code, 409)
+        self.assertEqual(self.client.post(endpoint, json={**body, "reviewed_pages": [2]}).status_code, 202)
+        db.session.expire_all()
+        process_job(db.session.get(Job, deck.job_id))
+        self.assertEqual(detect.call_count, 2)  # Never re-detect a manually reviewed slide.
+        self.assertEqual(describe.call_count, 2)
+        self.assertEqual(Flowchart.query.count(), 2)
+        self.assertTrue(json.loads(deck.pages_json)[1]["manual_review"])
+
+    @patch("backend.jobs.decks.detect_regions")
+    def test_retry_one_failed_slide_preserves_saved_crops(self, detect):
+        deck_id = self.upload(3)
+        deck = db.session.get(SlideDeck, deck_id)
+        detect.side_effect = [[REGION], DeckError("failed"), DeckError("failed")]
+        process_job(db.session.get(Job, deck.job_id))
+        items = self.review_items(deck_id)
+        items[0]["title"] = "User edit"
+        items.append({"page_number": 2, "box": REGION["box_2d"], "title": "Manual", "selected": True})
+        body = {"revision": 0, "items": items, "retry_page": 2}
+        endpoint = f"/decks/{deck_id}/review"
+        for patch_data in ({"retry_page": 1}, {"retry_page": True}, {"reviewed_pages": [True]},
+                           {"reviewed_pages": [4]}, {"reviewed_pages": [2]}, {"generate": True}):
+            self.assertEqual(self.client.post(endpoint, json={**body, **patch_data}).status_code, 400)
+        self.assertEqual(self.client.post(endpoint, json=body).status_code, 202)
+        self.assertEqual(self.client.post(endpoint, json=body).status_code, 409)
+        db.session.expire_all()
+        detect.side_effect = [[REGION]]  # Matches the saved manual crop; do not duplicate it.
+        process_job(db.session.get(Job, deck.job_id))
+        self.assertEqual(detect.call_count, 4)
+        result = self.client.get(f"/decks/{deck_id}").get_json()
+        self.assertEqual([page["status"] for page in result["pages"]], ["done", "done", "failed"])
+        self.assertEqual([item["title"] for item in result["items"]], ["User edit", "Manual"])
+        self.assertEqual(Flowchart.query.count(), 0)
+        # A whole-deck retry must clear the earlier single-slide target.
+        self.assertEqual(self.client.post(f"/decks/{deck_id}/retry").status_code, 200)
+        db.session.expire_all()
+        detect.side_effect = [[]]
+        process_job(db.session.get(Job, deck.job_id))
+        self.assertEqual(detect.call_count, 5)
+        self.assertTrue(all(p["status"] == "done" for p in json.loads(deck.pages_json)))
+
+    @patch("backend.jobs.decks.describe_image", return_value=DESCRIPTION)
+    @patch("backend.jobs.decks.detect_regions")
+    def test_failed_slide_can_be_explicitly_reviewed_without_diagrams(self, detect, describe):
+        deck_id = self.upload(2)
+        deck = db.session.get(SlideDeck, deck_id)
+        detect.side_effect = [[REGION], DeckError("failed")]
+        process_job(db.session.get(Job, deck.job_id))
+        response = self.client.post(f"/decks/{deck_id}/review", json={
+            "revision": 0, "items": self.review_items(deck_id), "reviewed_pages": [2], "generate": True})
+        self.assertEqual(response.status_code, 202)
+        db.session.expire_all()
+        process_job(db.session.get(Job, deck.job_id))
+        self.assertEqual(describe.call_count, 1)
+        self.assertEqual(detect.call_count, 2)
+
     @patch("backend.jobs.decks.detect_regions", return_value=[REGION])
     def test_worker_publishes_descriptions_without_a_browser(self, detect):
         deck_id = self.upload()

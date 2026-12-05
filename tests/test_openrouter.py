@@ -86,6 +86,22 @@ class OpenRouterTests(unittest.TestCase):
 
 
 class PrivacyRouteTests(unittest.TestCase):
+    @patch.dict(os.environ, {"AI_PROVIDER": "gemini", "GEMINI_API_KEY": "test-key",
+                             "ACCESSFLOW_OPENROUTER_API_KEY": "unused-key",
+                             "GEMINI_DECK_MODEL": "gemini-2.5-flash", "GEMINI_DESCRIPTION_MODEL": "gemini-2.5-flash"})
+    @patch("backend.ai_provider.OpenAI")
+    @patch("backend.pipeline.deck_detection.genai.Client")
+    def test_gemini_restores_original_models_even_with_openrouter_key(self, gemini, openrouter):
+        self.assertEqual(selected_provider(), "gemini")
+        gemini.return_value.models.generate_content.return_value.text = json.dumps([deck_tests.REGION])
+        self.assertEqual(detect_regions(Image.new("RGB", (20, 20))), [deck_tests.REGION])
+        self.assertEqual(gemini.return_value.models.generate_content.call_args.kwargs["model"], "gemini-2.5-flash")
+        gemini.return_value.models.generate_content.return_value.text = json.dumps({
+            "alt_text": "Protein", "description": "Four levels", "transcribed_text": "Primary"})
+        self.assertEqual(describe_image(b"test")["short_alt"], "Protein")
+        self.assertEqual(gemini.return_value.models.generate_content.call_args.kwargs["model"], "gemini-2.5-flash")
+        openrouter.assert_not_called()
+
     def test_public_policy_contains_no_credentials_and_follows_provider(self):
         from backend.app_factory import create_app
         with patch.dict(os.environ, {"DATABASE_URL": "sqlite:///:memory:", "AUTO_CREATE_TABLES": "1",

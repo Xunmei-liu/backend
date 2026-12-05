@@ -16,10 +16,12 @@ from backend.pipeline.deck_detection import (
     embedded_image_boxes,
     refine_regions,
     render_slide,
+    intersection_over_union,
+    MAX_REGIONS,
 )
 
 
-def process_deck(deck_id, describe=None, phase="legacy"):
+def process_deck(deck_id, describe=None, phase="legacy", retry_page=None):
     """Keep successful crops and completed descriptions on retry."""
     describe = describe or describe_image
     deck = db.session.get(SlideDeck, deck_id)
@@ -45,7 +47,7 @@ def process_deck(deck_id, describe=None, phase="legacy"):
             raise DeckError(message) from exc
     pages = json.loads(deck.pages_json)
     for index, page_status in enumerate(pages):
-        if page_status["status"] == "done":
+        if phase == "generate" or page_status["status"] == "done" or (retry_page is not None and retry_page != index + 1):
             continue
         try:
             if not deck.pdf_data:
@@ -55,7 +57,14 @@ def process_deck(deck_id, describe=None, phase="legacy"):
                 regions = refine_regions(
                     detect_regions(image), embedded_image_boxes(deck.pdf_data, index)
                 )
-                for position, region in enumerate(regions, 1):
+                existing = DeckDiagram.query.filter_by(deck_id=deck.id, page_number=index + 1).all()
+                # Manual crops saved before a retry must keep their identity and geometry.
+                regions = [region for region in regions if not any(
+                    intersection_over_union(region["box_2d"], json.loads(item.box_json)) > 0.85
+                    for item in existing
+                )][:max(0, MAX_REGIONS - len(existing))]
+                start = max((item.position for item in existing), default=0) + 1
+                for position, region in enumerate(regions, start):
                     image_id = get_store().put(
                         deck.owner_id, crop_region(image, region["box_2d"]), "image/png"
                     )
@@ -71,7 +80,7 @@ def process_deck(deck_id, describe=None, phase="legacy"):
                             status="review" if phase == "detect" else "queued",
                         )
                     )
-                pages[index] = {"status": "done", "count": len(regions)}
+                pages[index] = {"status": "done", "count": len(existing) + len(regions)}
                 deck.pages_json = json.dumps(pages)
                 db.session.commit()  # Crops and the page checkpoint are atomic.
             finally:

@@ -186,10 +186,11 @@ def save_review(deck_id):
     deck = owned_deck(deck_id)
     job = db.session.get(Job, deck.job_id)
     payload = json.loads(job.payload) if job else {}
-    if not job or job.status != "done" or payload.get("phase") != "detect":
+    if not job or job.status not in ("done", "failed") or payload.get("phase") != "detect":
         return jsonify(error="Wait for detection to finish before reviewing crops."), 409
-    if any(p["status"] != "done" for p in json.loads(deck.pages_json)) or not deck.pdf_data:
-        return jsonify(error="Retry failed slides before confirming crops."), 409
+    if not deck.pdf_data or deck.conversion_status != "ready":
+        return jsonify(error="The source slides are not ready for review."), 409
+    pages = json.loads(deck.pages_json)
     body = request.get_json(silent=True)
     if not isinstance(body, dict) or not isinstance(body.get("items"), list):
         return jsonify(error="Provide the diagram selections."), 400
@@ -198,6 +199,15 @@ def save_review(deck_id):
     generate = body.get("generate", False)
     if not isinstance(generate, bool) or len(body["items"]) > deck.page_count * MAX_REGIONS:
         return jsonify(error="Invalid review request."), 400
+    reviewed = body.get("reviewed_pages", [])
+    retry_page = body.get("retry_page")
+    if (not isinstance(reviewed, list)
+            or any(type(p) is not int or not 1 <= p <= deck.page_count for p in reviewed)):
+        return jsonify(error="Invalid reviewed slides."), 400
+    if retry_page is not None and (
+            type(retry_page) is not int or not 1 <= retry_page <= deck.page_count
+            or pages[retry_page - 1]["status"] == "done" or retry_page in reviewed or generate):
+        return jsonify(error="Choose an unfinished slide to retry."), 400
     existing = {item.id: item for item in DeckDiagram.query.filter_by(deck_id=deck.id).all()}
     seen, counts, checked = set(), {}, []
     for data in body["items"]:
@@ -223,11 +233,20 @@ def save_review(deck_id):
         return jsonify(error="Keep existing diagrams in the review; uncheck any you do not need."), 400
     if generate and not any(item[4] for item in checked):
         return jsonify(error="Select at least one diagram."), 400
+    for page in reviewed:
+        if pages[page - 1]["status"] != "done":
+            pages[page - 1] = {"status": "done", "count": counts.get(page, 0), "manual_review": True}
+    if generate and any(page["status"] != "done" for page in pages):
+        return jsonify(error="Review each unfinished slide manually or retry it before generating descriptions."), 409
     updated_payload = {**payload, "revision": payload.get("revision", 0) + 1}
+    updated_payload.pop("retry_page", None)
     if generate:
         updated_payload["phase"] = "generate"
-    changed = Job.query.filter_by(id=job.id, status="done", payload=job.payload).update({
-        "payload": json.dumps(updated_payload), "status": "queued" if generate else "done",
+    if retry_page is not None:
+        updated_payload["retry_page"] = retry_page
+    queued = generate or retry_page is not None
+    changed = Job.query.filter_by(id=job.id, status=job.status, payload=job.payload).update({
+        "payload": json.dumps(updated_payload), "status": "queued" if queued else "done",
         "started_at": None, "finished_at": None, "error": None, "result": None,
     }, synchronize_session=False)
     if not changed:
@@ -249,8 +268,9 @@ def save_review(deck_id):
         item.title = title
         item.status = ("queued" if generate else "review") if selected else "excluded"
         item.error = None
+    deck.pages_json = json.dumps(pages)
     db.session.commit()
-    return jsonify(ok=True), 202 if generate else 200
+    return jsonify(ok=True), 202 if queued else 200
 
 
 @decks_bp.post("/decks/<deck_id>/diagrams/<item_id>/finalize")
@@ -299,6 +319,12 @@ def finalize_diagram(deck_id, item_id):
 @require_auth
 def retry_deck(deck_id):
     deck = owned_deck(deck_id)
+    job = db.session.get(Job, deck.job_id)
+    if not job:
+        return jsonify(error="The deck job is unavailable."), 409
+    payload = json.loads(job.payload)
+    payload.pop("retry_page", None)
+    payload["revision"] = payload.get("revision", 0) + 1
     changed = Job.query.filter(Job.id == deck.job_id, Job.status.in_(["done", "failed"])).update(
         {
             "status": "queued",
@@ -306,6 +332,7 @@ def retry_deck(deck_id):
             "finished_at": None,
             "error": None,
             "result": None,
+            "payload": json.dumps(payload),
         },
         synchronize_session=False,
     )
